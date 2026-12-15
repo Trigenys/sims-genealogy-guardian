@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "consent_id": "00000000-0000-4000-8000-000000000001",
+  "plan_id": "00000000-0000-4000-8000-000000000002",
+  "plan_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "lineage_id": "fixture-lineage",
+  "branch_id": "fixture-branch",
+  "slot_id": "fixture-slot",
+  "game_build": "fixture-build",
+  "baseline_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "session_id": "fixture-session",
+  "confirmed_at_utc": "2026-12-15T20:00:00Z",
+  "decision": "approve"
+}
