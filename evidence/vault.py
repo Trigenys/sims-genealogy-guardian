@@ -19,16 +19,33 @@ class Vault:
 
     def append(self, snapshot):
         value = normalize_snapshot(snapshot)
-        digest, raw = sha(value), canonical(value)
+        return self.import_history([value], identity=scope(value))[0]
+
+    def import_history(self, snapshots, *, identity):
+        """One scoped atomic batch; duplicate snapshots converge, branches never merge."""
+        if not isinstance(snapshots, (list, tuple)) or len(snapshots) > 1024:
+            raise ValueError("invalid batch; import at most 1024 snapshots per transaction")
+        identity = tuple(identity)
+        digests = []
+        total = 0
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            existing = db.execute("SELECT payload FROM snapshots WHERE digest=?", (digest,)).fetchone()
-            if existing is not None:
-                if existing[0] != raw:
-                    raise ValueError("stored evidence differs from digest")
-            else:
-                db.execute("INSERT INTO snapshots VALUES (?,?,?,?,?,?)", (digest,) + scope(value) + (value["captured_at_utc"], raw))
-        return digest
+            for snapshot in snapshots:
+                value = normalize_snapshot(snapshot)
+                if scope(value) != identity:
+                    raise ValueError("snapshot scope mismatch")
+                digest, raw = sha(value), canonical(value)
+                total += len(raw)
+                if total > 64 * 1024 * 1024:
+                    raise ValueError("batch byte budget exceeded")
+                existing = db.execute("SELECT digest,lineage,branch,slot,captured,payload FROM snapshots WHERE digest=?", (digest,)).fetchone()
+                if existing is not None:
+                    if self._verify(existing) != value:
+                        raise ValueError("stored evidence differs from digest")
+                else:
+                    db.execute("INSERT INTO snapshots VALUES (?,?,?,?,?,?)", (digest,) + scope(value) + (value["captured_at_utc"], raw))
+                digests.append(digest)
+        return digests
 
     @staticmethod
     def _verify(row):
