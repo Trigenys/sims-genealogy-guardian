@@ -1,0 +1,1 @@
+{"schema":1,"lineage":"demo","sims":["1","2","3"],"relations":[{"kind":"parent","a":"1","b":"3"},{"kind":"married","a":"1","b":"2"}]}
