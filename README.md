@@ -1,13 +1,12 @@
 # Sims Genealogy Guardian
 
-Offline-first Sims 4 genealogy preservation, evidence-based family relationship diagnostics and recoverable repairs across legacy and modern game builds.
+Prototype autonome de conservation et diagnostic de généalogie des Sims 4. **Pas encore installable dans le jeu.**
 
-**Status:** repository bootstrap / discovery. No product implementation or deployment is implied.
+```sh
+python guardian.py examples/previous.json examples/current.json
+python -m unittest discover -s tests -v
+```
 
-## Engineering baseline
+Le moteur compare deux instantanés synthétiques JSON de même lignée. Aucune sauvegarde .save n'est lue ou écrite. Une disparition peut être légitime; aucune réparation automatique ni mariage inféré. Voir [architecture et qualification](docs/architecture.md).
 
-- AppFactory-managed repository identity and shared Project Automation.
-- Product-owned architecture, stack selection, tests and release policy.
-- [Documentation index](docs/README.md).
-
-No runtime, external infrastructure, release automation or language-specific dependencies are installed. Record stack decisions and qualification evidence before adding build workflows.
+AppFactory-managed repository; shared Project Automation retained. 
