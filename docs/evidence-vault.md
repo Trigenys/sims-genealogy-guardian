@@ -1,0 +1,2 @@
+# Evidence Vault (offline prototype)
+Refs #20 #21. Adopt Python sqlite3 transactional storage; FULL synchronous, BEGIN IMMEDIATE and parameterized queries. Append-only API, content hash and canonical bytes validated on reads; deduplication by digest. Scope is lineage/branch/slot, no automatic branch merge. This is not a tamper-proof signature or a native repair journal. No game API dependency. Runtime availability of sqlite3 in TS4 not yet proven; offline core is qualified separately. Event capture, crash-injection and backup/retention remain open.
