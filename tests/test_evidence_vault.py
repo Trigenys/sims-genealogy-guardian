@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,7 +33,7 @@ class VaultTests(unittest.TestCase):
 
     def test_tampering(self):
         d = self.v.append(snap())
-        with sqlite3.connect(str(self.path)) as db:
+        with closing(sqlite3.connect(str(self.path))) as db, db:
             db.execute("UPDATE snapshots SET captured=? WHERE digest=?",("2026-02-01T00:00:00Z",d))
         with self.assertRaises(ValueError): self.v.get(d,identity=self.identity)
 

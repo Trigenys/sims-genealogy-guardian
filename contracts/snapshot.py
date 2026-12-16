@@ -74,7 +74,7 @@ def normalize_snapshot(data):
         if a == b:
             raise ValueError("self relationship")
         if kind == "parent":
-            if parent_type not in PARENT_TYPES:
+            if not isinstance(parent_type, str) or parent_type not in PARENT_TYPES:
                 raise ValueError("invalid parent type")
         elif isinstance(kind, str) and kind in UNIONS:
             if parent_type is not None:
