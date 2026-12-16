@@ -29,3 +29,8 @@ class ContractTests(unittest.TestCase):
     def test_conflicting_parent_types(self):
         rows=snap()["relations"]+[dict(kind="parent",a="1",b="3",parent_type="biological")]
         with self.assertRaises(ValueError): normalize_snapshot(snap(relations=rows))
+
+    def test_invalid_parent_type_is_controlled(self):
+        for value in ([], {}, 3, None):
+            with self.assertRaises(ValueError):
+                normalize_snapshot(snap(relations=[dict(kind="parent", a="1", b="3", parent_type=value)]))
