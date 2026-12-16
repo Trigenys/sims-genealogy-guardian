@@ -1,20 +1,24 @@
 """Save importer: non-destructive inspection of a copied .save (issue #19).
 
 What this module does, on a copy only:
-- refuses symlinks and any path inside a protected folder (the live Saves
-  folder the caller names), opens the file read-only, never writes or renames;
-- hashes the file in chunks before and after reading and checks size and
-  modification time, so a change during import is detected and refused;
+- requires the caller to name the protected folders (at least the live Saves
+  folder), refuses any path inside them, any symlink in the path, and any file
+  with more than one hard link, opens the file read-only, never writes;
+- checks the file identity (device, inode, size, modification time) at open
+  and at the end, and hashes it in chunks before and after reading, so a
+  change or a swap during import is detected and refused;
 - reads the DBPF container header and resource index with bounds checks and
-  turns malformed input into SaveImportError, never a crash or a partial read;
+  fixed limits on index size and entry count, independent of the file size,
+  and turns malformed input into SaveImportError, never a crash;
 - records provenance: SHA-256, size, slot from the file name, and the build,
   lineage and branch as declared by the player (the build is not read from the
   file yet).
 
 What it does not do: it does not decode the save game data inside the
 container. Relationship extraction comes from an external extractor's JSON
-(see load_extraction). TS4 Save Data Reader (GPL-3.0 per docs/strategy.md) is
-only evaluated as a separate tool; none of its code is incorporated here.
+(see load_extraction). TS4 Save Data Reader is GPL-3.0 (license checked in
+the cross-review of PR #44); it is only considered as a separate external
+tool, with no code incorporated and no coupled distribution.
 """
 import hashlib
 import os
@@ -28,7 +32,9 @@ from .model import (Capture, CaptureContext, Observation, UNION_STATES, opaque_i
 DEFAULT_MAX_BYTES = 2 * 1024 ** 3
 CHUNK = 1024 * 1024
 HEADER_SIZE = 96
-_SLOT_RE = re.compile(r'^Slot_([0-9A-Fa-f]{8})\.save(?:\.ver([0-9]))?$')
+MAX_INDEX_BYTES = 64 * 1024 * 1024
+MAX_INDEX_ENTRIES = 1000000
+_SLOT_RE = re.compile(r'Slot_([0-9A-Fa-f]{8})\.save(?:\.ver([0-9]))?')
 EXTRACTION_KIND = 'genealogy-guardian/save-extraction'
 EXTRACTOR_ADAPTER = 'save-extraction/1'
 COMPRESSION_NAMES = {0x0000: 'none', 0x5A42: 'zlib', 0xFFFF: 'streamable', 0xFFFE: 'internal', 0xFFE0: 'deleted'}
@@ -89,7 +95,9 @@ def parse_dbpf(handle, size):
         index_pos, = struct.unpack_from('<I', header, 40)
     if count == 0:
         return dict(version='%d.%d' % (major, minor), entries=0, types={}, compression={})
-    if index_pos < HEADER_SIZE or index_size < 4:
+    if count > MAX_INDEX_ENTRIES:
+        raise SaveImportError('index entry count above the fixed limit')
+    if index_pos < HEADER_SIZE or index_size < 4 or index_size > MAX_INDEX_BYTES:
         raise SaveImportError('index position or size out of range')
     index = _read_at(handle, size, index_pos, index_size)
     flags, = struct.unpack_from('<I', index, 0)
@@ -152,28 +160,55 @@ class SaveInspection(object):
                     content_decoded=False)
 
 
-def inspect_save_copy(path, declared_build, protected_dirs=(), max_bytes=DEFAULT_MAX_BYTES):
-    """Inspect a copied save without changing it. Raises SaveImportError."""
+def _has_symlink(path):
+    current = os.path.abspath(path)
+    while True:
+        if os.path.islink(current):
+            return True
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
+
+
+def _identity(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def inspect_save_copy(path, declared_build, protected_dirs, max_bytes=DEFAULT_MAX_BYTES):
+    """Inspect a copied save without changing it. Raises SaveImportError.
+
+    protected_dirs must name at least the live Saves folder: the copy has to be
+    outside every one of them.
+    """
     build = parse_build(declared_build)
-    if os.path.islink(path):
-        raise SaveImportError('symlinks are refused; give the copied file itself')
+    protected_dirs = list(protected_dirs or ())
+    if not protected_dirs:
+        raise SaveImportError('name the protected folders (at least the live Saves folder)')
+    if _has_symlink(path):
+        raise SaveImportError('symlinks are refused anywhere in the path; give the copied file itself')
     for folder in protected_dirs:
         if _inside(path, folder):
             raise SaveImportError('this file is inside a protected folder; import a copy instead')
     if not os.path.isfile(path):
         raise SaveImportError('not a regular file')
     before = os.stat(path)
+    if before.st_nlink > 1:
+        raise SaveImportError('the file has other hard links; it may be the original save')
     if before.st_size > max_bytes:
         raise SaveImportError('file exceeds the import byte budget; no truncation')
     with open(path, 'rb') as handle:
+        if _identity(os.fstat(handle.fileno())) != _identity(before):
+            raise SaveImportError('the file changed between check and open')
         first = _fingerprint(handle, before.st_size)
         container = parse_dbpf(handle, before.st_size)
         second = _fingerprint(handle, before.st_size)
+        opened_end = os.fstat(handle.fileno())
     after = os.stat(path)
-    if first != second or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+    if first != second or not (_identity(before) == _identity(opened_end) == _identity(after)):
         raise SaveImportError('the file changed during import; nothing was recorded')
     name = os.path.basename(path)
-    match = _SLOT_RE.match(name)
+    match = _SLOT_RE.fullmatch(name)
     result = SaveInspection()
     result.file_name = name
     result.sha256 = first
@@ -202,30 +237,43 @@ class OfflineReport(object):
 def load_extraction(data, inspection, context):
     """Validate an external extractor's JSON against one inspected file.
 
-    Expected shape (schema 1, no other keys):
-    {"kind": "genealogy-guardian/save-extraction", "schema": 1,
-     "source_sha256": <sha of the inspected copy>, "extractor": "<name/version>",
-     "extracted_at_utc": "...Z", "sims": [ids], "parents": [{"parent","child"}],
-     "unions": [{"a","b","state"}]}
-    The extraction is tied to the exact bytes inspected; anything else is refused.
+    Expected shape (schema 2, no other keys):
+    {"kind": "genealogy-guardian/save-extraction", "schema": 2,
+     "source_sha256": <sha of the inspected copy>, "extractor": "<name>",
+     "extractor_version": "<version>", "extracted_at_utc": "...Z",
+     "original_captured_at_utc": "...Z" or null,
+     "sims": [ids], "parents": [{"parent","child"}], "unions": [{"a","b","state"}]}
+
+    The SHA-256 ties the extraction to the exact bytes inspected; it does not
+    attest the extracted content nor the lineage, which stay declared. When the
+    original capture date is unknown the result is archive-only: no snapshot
+    chronology is built from it. The coverage of an external extraction is
+    never 'complete'.
     """
     if not isinstance(context, CaptureContext):
         raise TypeError('context must be a CaptureContext')
-    keys = {'kind', 'schema', 'source_sha256', 'extractor', 'extracted_at_utc', 'sims', 'parents', 'unions'}
+    keys = {'kind', 'schema', 'source_sha256', 'extractor', 'extractor_version', 'extracted_at_utc',
+            'original_captured_at_utc', 'sims', 'parents', 'unions'}
     if not isinstance(data, dict) or set(data) != keys:
         raise SaveImportError('extraction has missing or unknown fields')
-    if data['kind'] != EXTRACTION_KIND or type(data['schema']) is not int or data['schema'] != 1:
+    if data['kind'] != EXTRACTION_KIND or type(data['schema']) is not int or data['schema'] != 2:
         raise SaveImportError('unsupported extraction kind or schema')
     if data['source_sha256'] != inspection.sha256:
         raise SaveImportError('extraction does not come from the inspected copy')
+    if inspection.slot_from_name and inspection.slot_from_name != context.slot_id:
+        raise SaveImportError('slot in the file name differs from the declared slot')
     try:
-        opaque_id(data['extractor'], 'extractor')
-        at = utc_timestamp(data['extracted_at_utc'])
-        if inspection.slot_from_name and inspection.slot_from_name != context.slot_id:
-            raise SaveImportError('slot in the file name differs from the declared slot')
-        obs = Observation()
-        if not isinstance(data['sims'], list) or not isinstance(data['parents'], list) or not isinstance(data['unions'], list):
+        extractor = opaque_id(data['extractor'], 'extractor')
+        version = opaque_id(data['extractor_version'], 'extractor_version')
+        extracted_at = utc_timestamp(data['extracted_at_utc'])
+        original = data['original_captured_at_utc']
+        if original is not None:
+            original = utc_timestamp(original)
+            if original > extracted_at:
+                raise SaveImportError('original capture date is after the extraction date')
+        if not all(isinstance(data[k], list) for k in ('sims', 'parents', 'unions')):
             raise SaveImportError('sims, parents and unions must be lists')
+        obs = Observation()
         for value in data['sims']:
             obs.sims.add(sim_id(value))
         for row in data['parents']:
@@ -235,25 +283,41 @@ def load_extraction(data, inspection, context):
             if parent == child:
                 raise SaveImportError('self parent in extraction')
             obs.parents.add((parent, child))
-            if parent not in obs.sims:
-                obs.anomaly('parent_not_loaded', parent=parent, child=child)
+        states = {}
         for row in data['unions']:
             if not isinstance(row, dict) or set(row) != {'a', 'b', 'state'} or row['state'] not in UNION_STATES:
                 raise SaveImportError('bad union row')
-            key = union_key(row['a'], row['b'])
-            if obs.unions.get(key, row['state']) != row['state']:
-                raise SaveImportError('conflicting union states in extraction')
-            obs.unions[key] = row['state']
+            states.setdefault(union_key(row['a'], row['b']), set()).add(row['state'])
     except SaveImportError:
         raise
     except (TypeError, ValueError) as error:
         raise SaveImportError(str(error))
+    for parent, child in sorted(obs.parents):
+        if parent not in obs.sims:
+            obs.anomaly('parent_not_loaded', parent=parent, child=child)
+        if child not in obs.sims:
+            obs.anomaly('child_not_loaded', parent=parent, child=child)
+    for (a, b), found in sorted(states.items()):
+        for sid in (a, b):
+            if sid not in obs.sims:
+                obs.anomaly('union_endpoint_not_loaded', a=a, b=b, missing=sid)
+        if len(found) == 1:
+            obs.unions[(a, b)] = found.pop()
+        else:
+            obs.union_conflicts[(a, b)] = sorted(found)
+            obs.anomaly('union_conflict', a=a, b=b, states=sorted(found))
     children = {}
     for parent, child in obs.parents:
         children.setdefault(child, set()).add(parent)
     for child, parents in sorted(children.items()):
         if len(parents) > 2:
             obs.anomaly('more_than_two_parents', sim=child, count=len(parents))
-    notes = ['extractor:' + data['extractor'], 'source_sha256:' + inspection.sha256,
-             'build_source:declared', 'not_qualified_in_game']
-    return Capture(context, OfflineReport(inspection.declared_build), obs.freeze(), at, notes)
+    provenance = dict(source='external_extraction', extractor=extractor, extractor_version=version,
+                      extracted_at_utc=extracted_at, original_captured_at_utc=original,
+                      source_sha256=inspection.sha256, source_size=inspection.size,
+                      source_file_name=inspection.file_name, build_source='declared',
+                      content_attested=False, lineage_source='declared')
+    notes = ['not_qualified_in_game']
+    if original is None:
+        notes.append('archive_only:capture_date_unknown')
+    return Capture(context, OfflineReport(inspection.declared_build), obs.freeze(), original, notes, provenance)
