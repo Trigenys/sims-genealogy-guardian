@@ -5,11 +5,12 @@ nothing about a real build: that needs the in-game recipe on a copied save.
 """
 import unittest
 
-import guardian
+from contracts.snapshot import normalize_snapshot, scope, sha
+from core.consistency import consistency
 from game.adapters.base import UnionBitMap
 from game.capabilities import LEGACY_ADAPTER, MODERN_ADAPTER, READ_EXPERIMENTAL
 from game.capture import CaptureRefused, capture
-from game.model import CaptureContext, sim_id
+from game.model import CaptureContext, opaque_id, sim_id, utc_timestamp
 from game.source import ReadOnlyView
 from game_sim import ALL_SURFACES, GAME_ABI, LEGACY_BUILD, MODERN_BUILD, SimulatedGame
 
@@ -52,7 +53,8 @@ class LegacyCaptureTests(unittest.TestCase):
         self.assertEqual(doc['mode'], READ_EXPERIMENTAL)
         self.assertFalse(doc['qualified'])
         self.assertFalse(doc['write_allowed'])
-        self.assertTrue(doc['complete'])
+        self.assertTrue(doc['reads_ok'])
+        self.assertEqual(doc['coverage'], 'unknown')   # never complete when not qualified
         self.assertEqual(doc['parents'], [dict(parent='1', child='3'), dict(parent='2', child='3'), dict(parent='99', child='4')])
         self.assertEqual(doc['unions'], [dict(a='1', b='2', state='married'), dict(a='3', b='4', state='divorced')])
         self.assertEqual(doc['unmapped_relationship_bits'], ['tok.friend'])
@@ -82,6 +84,9 @@ class LegacyCaptureTests(unittest.TestCase):
         cap = run(game)
         self.assertEqual(cap.to_dict()['unions'], [])
         self.assertIn('union_conflict', codes(cap))
+        # Both states stay as evidence in the snapshot; the core flags them.
+        findings = consistency(cap.to_snapshot_v2())['findings']
+        self.assertIn(dict(code='ambiguous_union_state', a='1', b='2', states=['married', 'widowed']), findings)
 
     def test_one_sided_union_flagged(self):
         cap = run(family(bits={1: [(2, 'tok.married')]}))
@@ -97,11 +102,13 @@ class LegacyCaptureTests(unittest.TestCase):
         cap = run(family(genealogy={3: [3, 0, 'x']}))
         self.assertIn('self_parent', codes(cap))
         self.assertIn('invalid_sim_id', codes(cap))
-        self.assertFalse(cap.observation.complete)
+        self.assertFalse(cap.observation.reads_ok)
+        self.assertEqual(cap.coverage, 'partial')
 
-    def test_read_error_marks_capture_incomplete(self):
+    def test_read_error_marks_capture_partial(self):
         cap = run(family(failing={('genealogy_parents', 4)}))
-        self.assertFalse(cap.to_dict()['complete'])
+        self.assertFalse(cap.to_dict()['reads_ok'])
+        self.assertEqual(cap.to_snapshot_v2()['coverage'], 'partial')
         self.assertIn(dict(code='read_error', surface='genealogy_parents', sim='4', error='RuntimeError'),
                       cap.observation.anomalies)
 
@@ -110,21 +117,32 @@ class LegacyCaptureTests(unittest.TestCase):
         b = run(family(sims=[4, 3, 2, 1]))
         self.assertEqual(a.sha256(), b.sha256())
 
-    def test_core_projection_feeds_guardian(self):
-        before = run(family()).to_core_snapshot()
-        after = run(family(genealogy={3: [1], 4: [99]})).to_core_snapshot()
-        self.assertEqual(before['lineage'], 'lineage-a/branch-main/Slot_00000002')
-        report = guardian.compare(before, after)
-        # The purged parent 99 stays a dangling edge for review, never a recreated Sim.
-        self.assertEqual([i['code'] for i in report['issues']], ['endpoint_not_in_snapshot', 'historical_parent_missing'])
-        self.assertFalse(report['repair_allowed'])
+    def test_union_endpoint_not_loaded(self):
+        cap = run(family(bits={1: [(77, 'tok.married')]}))
+        self.assertIn(dict(code='union_endpoint_not_loaded', sim='1', other='77'), cap.observation.anomalies)
 
-    def test_branches_are_not_one_lineage(self):
-        main = run(family()).to_core_snapshot()
-        other = capture(family(), CaptureContext('lineage-a', 'branch-b', 'Slot_00000002'), AT,
-                        abi=GAME_ABI, union_bits=BITS).to_core_snapshot()
-        with self.assertRaises(ValueError):
-            guardian.compare(main, other)
+    def test_snapshot_v2_through_core_contract(self):
+        snap = run(family()).to_snapshot_v2()
+        self.assertEqual(snap, normalize_snapshot(snap))
+        self.assertEqual((snap['lineage_id'], snap['branch_id'], snap['slot_id']),
+                         ('lineage-a', 'branch-main', 'Slot_00000002'))
+        self.assertEqual((snap['game_build'], snap['adapter_id'], snap['coverage']),
+                         (LEGACY_BUILD, LEGACY_ADAPTER, 'unknown'))
+        self.assertTrue(all(r['parent_type'] == 'unknown' for r in snap['relations'] if r['kind'] == 'parent'))
+        # The purged parent 99 stays an observed endpoint, never a synthesized Sim.
+        self.assertNotIn('99', snap['sims'])
+        self.assertIn(dict(code='endpoint_not_observed', a='99', b='4', kind='parent'), consistency(snap)['findings'])
+
+    def test_raw_capture_digest_kept_apart(self):
+        cap = run(family())
+        self.assertNotEqual(cap.sha256(), sha(cap.to_snapshot_v2()))
+        self.assertIn('anomalies', cap.to_dict())
+
+    def test_scope_identities_do_not_collide(self):
+        a = capture(family(), CaptureContext('a/b', 'c', 'd'), AT, abi=GAME_ABI, union_bits=BITS).to_snapshot_v2()
+        b = capture(family(), CaptureContext('a', 'b/c', 'd'), AT, abi=GAME_ABI, union_bits=BITS).to_snapshot_v2()
+        self.assertNotEqual(scope(a), scope(b))
+        self.assertNotEqual(sha(a), sha(b))
 
 
 class ModernCaptureTests(unittest.TestCase):
@@ -143,7 +161,7 @@ class ModernCaptureTests(unittest.TestCase):
         game = family(build=MODERN_BUILD, surfaces=ALL_SURFACES - {'genealogy_parents'})
         cap = run(game)
         self.assertIn('genealogy_surface_absent', codes(cap))
-        self.assertTrue(cap.observation.complete)
+        self.assertTrue(cap.observation.reads_ok)
 
 
 class RefusalTests(unittest.TestCase):
@@ -170,13 +188,20 @@ class ModelTests(unittest.TestCase):
                 sim_id(bad)
 
     def test_context_ids(self):
-        for bad in ['', 'a b', 'é', 'x' * 257]:
+        for bad in ['', 'a b', 'é', 'x' * 257, 'a\n']:
             with self.assertRaises(ValueError):
                 CaptureContext(bad, 'b', 's')
 
     def test_bad_timestamp(self):
+        for bad in ['2026-12-15 20:00', '2026-02-31T00:00:00Z', '2026-12-15T20:00:00Z\n', '2026-13-01T00:00:00Z']:
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                utc_timestamp(bad)
         with self.assertRaises(ValueError):
             capture(family(), CTX, '2026-12-15 20:00', abi=GAME_ABI)
+
+    def test_opaque_id_fullmatch(self):
+        with self.assertRaises(ValueError):
+            opaque_id('lineage\n', 'lineage_id')
 
     def test_read_only_view(self):
         view = ReadOnlyView(family())

@@ -39,14 +39,14 @@ class BaseReadAdapter(object):
         try:
             raw_ids = list(self.source.sim_ids())
         except Exception as error:  # the whole capture is unusable
-            obs.complete = False
+            obs.reads_ok = False
             obs.anomaly('read_error', surface='sim_ids', error=type(error).__name__)
             return obs.freeze()
         for raw in raw_ids:
             try:
                 obs.sims.add(sim_id(raw))
             except ValueError:
-                obs.complete = False
+                obs.reads_ok = False
                 obs.anomaly('invalid_sim_id', surface='sim_ids')
         union_sides = {}
         for sid in sorted(obs.sims, key=int):
@@ -63,7 +63,7 @@ class BaseReadAdapter(object):
         try:
             raw_parents = list(self.parents_of(sid))
         except Exception as error:
-            obs.complete = False
+            obs.reads_ok = False
             obs.anomaly('read_error', surface=self.parent_surface, sim=sid, error=type(error).__name__)
             return
         parents = set()
@@ -71,7 +71,7 @@ class BaseReadAdapter(object):
             try:
                 parent = sim_id(raw)
             except ValueError:
-                obs.complete = False
+                obs.reads_ok = False
                 obs.anomaly('invalid_sim_id', surface=self.parent_surface, sim=sid)
                 continue
             if parent == sid:
@@ -90,7 +90,7 @@ class BaseReadAdapter(object):
         try:
             pairs = list(self.source.relationship_bits(int(sid)))
         except Exception as error:
-            obs.complete = False
+            obs.reads_ok = False
             obs.anomaly('read_error', surface='relationship_bits', sim=sid, error=type(error).__name__)
             return
         for pair in pairs:
@@ -98,11 +98,11 @@ class BaseReadAdapter(object):
                 other, token = pair
                 other = sim_id(other)
             except (TypeError, ValueError):
-                obs.complete = False
+                obs.reads_ok = False
                 obs.anomaly('invalid_relationship_bit', sim=sid)
                 continue
             if not isinstance(token, str) or not token:
-                obs.complete = False
+                obs.reads_ok = False
                 obs.anomaly('invalid_relationship_bit', sim=sid)
                 continue
             state = self.union_bits.state(token)
@@ -113,6 +113,8 @@ class BaseReadAdapter(object):
                 obs.anomaly('self_union', sim=sid)
                 continue
             key = union_key(sid, other)
+            if other not in obs.sims:
+                obs.anomaly('union_endpoint_not_loaded', sim=sid, other=other)
             union_sides.setdefault(key, {}).setdefault(sid, set()).add(state)
 
     @staticmethod
@@ -125,6 +127,7 @@ class BaseReadAdapter(object):
             a, b = key
             if len(states) != 1:
                 # Never pick one: the current union state is not a chronology.
+                obs.union_conflicts[key] = sorted(states)
                 obs.anomaly('union_conflict', a=a, b=b, states=sorted(states))
                 continue
             state = states.pop()

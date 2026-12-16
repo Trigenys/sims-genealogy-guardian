@@ -52,7 +52,7 @@ def parse_build(value):
     raw = value.strip()
     if not raw or len(raw) > 64 or raw != value:
         raise ValueError('game build must be a non-empty trimmed string up to 64 chars')
-    match = _BUILD_RE.match(raw)
+    match = _BUILD_RE.fullmatch(raw)
     if not match:
         return GameBuild(raw, None)
     parts = tuple(int(group) for group in match.groups() if group is not None)
